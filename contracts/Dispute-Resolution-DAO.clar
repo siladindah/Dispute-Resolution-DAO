@@ -14,10 +14,14 @@
 (define-constant MIN_STAKE u1000000)
 (define-constant ARBITRATOR_STAKE u5000000)
 (define-constant MAX_ARBITRATORS u20)
+(define-constant QUICK_SETTLEMENT_THRESHOLD u500000)
+(define-constant MIN_REPUTATION_FOR_QUICK_SETTLEMENT u200)
+(define-constant QUICK_SETTLEMENT_FEE_PERCENT u5)
 
 (define-data-var dispute-counter uint u0)
 (define-data-var total-arbitrators uint u0)
 (define-data-var dao-treasury uint u0)
+(define-data-var quick-settlements-counter uint u0)
 
 (define-map disputes
     uint
@@ -27,7 +31,7 @@
         arbitrator: (optional principal),
         amount: uint,
         description: (string-ascii 500),
-        status: (string-ascii 20),
+        status: (string-ascii 30),
         created-at: uint,
         voting-end: uint,
         plaintiff-evidence: (string-ascii 1000),
@@ -73,6 +77,15 @@
     uint
 )
 
+(define-map quick-settlements
+    uint
+    {
+        arbitrator: principal,
+        settled-at: uint,
+        fee-collected: uint,
+    }
+)
+
 (define-private (get-dispute-or-fail (dispute-id uint))
     (ok (unwrap! (map-get? disputes dispute-id) ERR_DISPUTE_NOT_FOUND))
 )
@@ -83,7 +96,7 @@
     arbitrator: (optional principal),
     amount: uint,
     description: (string-ascii 500),
-    status: (string-ascii 20),
+    status: (string-ascii 30),
     created-at: uint,
     voting-end: uint,
     plaintiff-evidence: (string-ascii 1000),
@@ -522,7 +535,7 @@
 
 (define-public (update-dispute-status
         (dispute-id uint)
-        (new-status (string-ascii 20))
+        (new-status (string-ascii 30))
     )
     (let ((dispute (try! (get-dispute-or-fail dispute-id))))
         (asserts!
@@ -582,6 +595,74 @@
         (asserts! (is-eq (get status dispute) "paused") ERR_NOT_AUTHORIZED)
         (map-set disputes dispute-id (merge dispute { status: "arbitration" }))
         (ok true)
+    )
+)
+
+(define-public (quick-settle-dispute
+        (dispute-id uint)
+        (favor-plaintiff bool)
+        (resolution (string-ascii 1000))
+    )
+    (let (
+            (dispute (try! (get-dispute-or-fail dispute-id)))
+            (arbitrator-info (unwrap! (map-get? arbitrators tx-sender) ERR_NOT_ARBITRATOR))
+            (dispute-amount (get amount dispute))
+            (settlement-fee (/ (* dispute-amount QUICK_SETTLEMENT_FEE_PERCENT) u100))
+        )
+        (asserts! (is-eq (get status dispute) "pending")
+            ERR_DISPUTE_ALREADY_RESOLVED
+        )
+        (asserts! (<= dispute-amount QUICK_SETTLEMENT_THRESHOLD)
+            ERR_INVALID_AMOUNT
+        )
+        (asserts!
+            (>= (get reputation arbitrator-info)
+                MIN_REPUTATION_FOR_QUICK_SETTLEMENT
+            )
+            ERR_INSUFFICIENT_STAKE
+        )
+        (asserts! (< (get active-disputes arbitrator-info) u3) ERR_NOT_AUTHORIZED)
+        (if favor-plaintiff
+            (begin
+                (try! (as-contract (stx-transfer? (- dispute-amount settlement-fee) tx-sender
+                    (get plaintiff dispute)
+                )))
+                (try! (as-contract (stx-transfer? settlement-fee tx-sender tx-sender)))
+                (map-set disputes dispute-id
+                    (merge dispute {
+                        status: "quick-resolved-plaintiff",
+                        resolution: resolution,
+                        arbitrator: (some tx-sender),
+                    })
+                )
+            )
+            (begin
+                (try! (as-contract (stx-transfer? (- dispute-amount settlement-fee) tx-sender
+                    (get defendant dispute)
+                )))
+                (try! (as-contract (stx-transfer? settlement-fee tx-sender tx-sender)))
+                (map-set disputes dispute-id
+                    (merge dispute {
+                        status: "quick-resolved-defendant",
+                        resolution: resolution,
+                        arbitrator: (some tx-sender),
+                    })
+                )
+            )
+        )
+        (map-set quick-settlements dispute-id {
+            arbitrator: tx-sender,
+            settled-at: burn-block-height,
+            fee-collected: settlement-fee,
+        })
+        (map-set user-stakes tx-sender
+            (+ (default-to u0 (map-get? user-stakes tx-sender)) settlement-fee)
+        )
+        (var-set quick-settlements-counter
+            (+ (var-get quick-settlements-counter) u1)
+        )
+        (update-arbitrator-stats tx-sender true)
+        (ok favor-plaintiff)
     )
 )
 
@@ -671,4 +752,39 @@
         )
         none
     )
+)
+
+(define-read-only (can-quick-settle
+        (dispute-id uint)
+        (arbitrator principal)
+    )
+    (match (get-dispute dispute-id)
+        dispute (let ((arbitrator-info (map-get? arbitrators arbitrator)))
+            (match arbitrator-info
+                arb-data (and
+                    (is-eq (get status dispute) "pending")
+                    (<= (get amount dispute) QUICK_SETTLEMENT_THRESHOLD)
+                    (>= (get reputation arb-data)
+                        MIN_REPUTATION_FOR_QUICK_SETTLEMENT
+                    )
+                    (< (get active-disputes arb-data) u3)
+                )
+                false
+            )
+        )
+        false
+    )
+)
+
+(define-read-only (get-quick-settlement-info (dispute-id uint))
+    (map-get? quick-settlements dispute-id)
+)
+
+(define-read-only (get-quick-settlement-stats)
+    {
+        total-quick-settlements: (var-get quick-settlements-counter),
+        quick-settlement-threshold: QUICK_SETTLEMENT_THRESHOLD,
+        min-reputation-required: MIN_REPUTATION_FOR_QUICK_SETTLEMENT,
+        settlement-fee-percent: QUICK_SETTLEMENT_FEE_PERCENT,
+    }
 )
