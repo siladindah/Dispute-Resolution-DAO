@@ -9,6 +9,9 @@
 (define-constant ERR_NOT_ARBITRATOR (err u108))
 (define-constant ERR_DISPUTE_LOCKED (err u109))
 (define-constant ERR_ALREADY_ARBITRATOR (err u110))
+(define-constant ERR_TEMPLATE_NOT_FOUND (err u111))
+(define-constant ERR_TEMPLATE_INACTIVE (err u112))
+(define-constant ERR_INVALID_TEMPLATE_DATA (err u113))
 
 (define-constant VOTING_PERIOD u144)
 (define-constant MIN_STAKE u1000000)
@@ -22,6 +25,7 @@
 (define-data-var total-arbitrators uint u0)
 (define-data-var dao-treasury uint u0)
 (define-data-var quick-settlements-counter uint u0)
+(define-data-var template-counter uint u0)
 
 (define-map disputes
     uint
@@ -83,6 +87,31 @@
         arbitrator: principal,
         settled-at: uint,
         fee-collected: uint,
+    }
+)
+
+(define-map dispute-templates
+    uint
+    {
+        name: (string-ascii 100),
+        category: (string-ascii 50),
+        description: (string-ascii 500),
+        min-amount: uint,
+        max-amount: uint,
+        required-evidence-fields: (string-ascii 200),
+        auto-arbitration-eligible: bool,
+        created-by: principal,
+        created-at: uint,
+        is-active: bool,
+        usage-count: uint,
+    }
+)
+
+(define-map template-categories
+    (string-ascii 50)
+    {
+        total-templates: uint,
+        active-templates: uint,
     }
 )
 
@@ -787,4 +816,190 @@
         min-reputation-required: MIN_REPUTATION_FOR_QUICK_SETTLEMENT,
         settlement-fee-percent: QUICK_SETTLEMENT_FEE_PERCENT,
     }
+)
+
+(define-public (create-dispute-template
+        (name (string-ascii 100))
+        (category (string-ascii 50))
+        (description (string-ascii 500))
+        (min-amount uint)
+        (max-amount uint)
+        (required-evidence-fields (string-ascii 200))
+        (auto-arbitration-eligible bool)
+    )
+    (let (
+            (template-id (+ (var-get template-counter) u1))
+            (current-stake (default-to u0 (map-get? user-stakes tx-sender)))
+        )
+        (asserts! (>= current-stake MIN_STAKE) ERR_INSUFFICIENT_STAKE)
+        (asserts! (> (len name) u0) ERR_INVALID_TEMPLATE_DATA)
+        (asserts! (> (len category) u0) ERR_INVALID_TEMPLATE_DATA)
+        (asserts! (<= min-amount max-amount) ERR_INVALID_TEMPLATE_DATA)
+        (map-set dispute-templates template-id {
+            name: name,
+            category: category,
+            description: description,
+            min-amount: min-amount,
+            max-amount: max-amount,
+            required-evidence-fields: required-evidence-fields,
+            auto-arbitration-eligible: auto-arbitration-eligible,
+            created-by: tx-sender,
+            created-at: burn-block-height,
+            is-active: true,
+            usage-count: u0,
+        })
+        (let ((category-data (default-to {
+                total-templates: u0,
+                active-templates: u0,
+            }
+                (map-get? template-categories category)
+            )))
+            (map-set template-categories category {
+                total-templates: (+ (get total-templates category-data) u1),
+                active-templates: (+ (get active-templates category-data) u1),
+            })
+        )
+        (var-set template-counter template-id)
+        (ok template-id)
+    )
+)
+
+(define-public (toggle-template-status (template-id uint))
+    (let (
+            (template (unwrap! (map-get? dispute-templates template-id)
+                ERR_TEMPLATE_NOT_FOUND
+            ))
+            (current-stake (default-to u0 (map-get? user-stakes tx-sender)))
+        )
+        (asserts! (>= current-stake MIN_STAKE) ERR_INSUFFICIENT_STAKE)
+        (asserts! (is-eq tx-sender (get created-by template)) ERR_NOT_AUTHORIZED)
+        (let (
+                (new-active-status (not (get is-active template)))
+                (category-data (unwrap! (map-get? template-categories (get category template))
+                    ERR_TEMPLATE_NOT_FOUND
+                ))
+            )
+            (map-set dispute-templates template-id
+                (merge template { is-active: new-active-status })
+            )
+            (if new-active-status
+                (map-set template-categories (get category template)
+                    (merge category-data { active-templates: (+ (get active-templates category-data) u1) })
+                )
+                (map-set template-categories (get category template)
+                    (merge category-data { active-templates: (- (get active-templates category-data) u1) })
+                )
+            )
+            (ok new-active-status)
+        )
+    )
+)
+
+(define-public (create-dispute-with-template
+        (template-id uint)
+        (defendant principal)
+        (amount uint)
+        (description (string-ascii 500))
+        (evidence (string-ascii 1000))
+    )
+    (let (
+            (template (unwrap! (map-get? dispute-templates template-id)
+                ERR_TEMPLATE_NOT_FOUND
+            ))
+            (dispute-id (+ (var-get dispute-counter) u1))
+            (current-stake (default-to u0 (map-get? user-stakes tx-sender)))
+        )
+        (asserts! (get is-active template) ERR_TEMPLATE_INACTIVE)
+        (asserts! (>= current-stake MIN_STAKE) ERR_INSUFFICIENT_STAKE)
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (not (is-eq tx-sender defendant)) ERR_NOT_AUTHORIZED)
+        (asserts! (>= amount (get min-amount template)) ERR_INVALID_AMOUNT)
+        (asserts! (<= amount (get max-amount template)) ERR_INVALID_AMOUNT)
+        (map-set disputes dispute-id {
+            plaintiff: tx-sender,
+            defendant: defendant,
+            arbitrator: none,
+            amount: amount,
+            description: description,
+            status: (if (get auto-arbitration-eligible template)
+                "awaiting-arbitrator"
+                "pending"
+            ),
+            created-at: burn-block-height,
+            voting-end: (+ burn-block-height VOTING_PERIOD),
+            plaintiff-evidence: evidence,
+            defendant-evidence: "",
+            resolution: "",
+            votes-for-plaintiff: u0,
+            votes-for-defendant: u0,
+            total-votes: u0,
+        })
+        (map-set dispute-stakes {
+            dispute-id: dispute-id,
+            user: tx-sender,
+        }
+            amount
+        )
+        (map-set dispute-templates template-id
+            (merge template { usage-count: (+ (get usage-count template) u1) })
+        )
+        (var-set dispute-counter dispute-id)
+        (ok dispute-id)
+    )
+)
+
+(define-read-only (get-dispute-template (template-id uint))
+    (map-get? dispute-templates template-id)
+)
+
+(define-read-only (get-template-category-stats (category (string-ascii 50)))
+    (map-get? template-categories category)
+)
+
+(define-read-only (validate-amount-for-template
+        (template-id uint)
+        (amount uint)
+    )
+    (match (get-dispute-template template-id)
+        template (and
+            (get is-active template)
+            (>= amount (get min-amount template))
+            (<= amount (get max-amount template))
+        )
+        false
+    )
+)
+
+(define-read-only (get-template-stats)
+    {
+        total-templates: (var-get template-counter),
+        total-template-usage: (fold +
+            (map get-template-usage-count (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10))
+            u0
+        ),
+    }
+)
+
+(define-read-only (get-template-usage-count (template-id uint))
+    (match (get-dispute-template template-id)
+        template (get usage-count template)
+        u0
+    )
+)
+
+(define-read-only (is-template-auto-arbitration-eligible (template-id uint))
+    (match (get-dispute-template template-id)
+        template (and
+            (get is-active template)
+            (get auto-arbitration-eligible template)
+        )
+        false
+    )
+)
+
+(define-read-only (get-active-templates-by-category (category (string-ascii 50)))
+    (match (get-template-category-stats category)
+        category-data (get active-templates category-data)
+        u0
+    )
 )
