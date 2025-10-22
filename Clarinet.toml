@@ -9,6 +9,16 @@ requirements = []
 path = 'contracts/Dispute-Resolution-DAO.clar'
 clarity_version = 3
 epoch = 3.1
+[contracts.Stake-Delegation]
+path = 'contracts/Stake-Delegation.clar'
+clarity_version = 3
+epoch = 3.1
+depends_on = ['Dispute-Resolution-DAO']
+[contracts.Dispute-Tags]
+path = 'contracts/Dispute-Tags.clar'
+clarity_version = 3
+epoch = 3.1
+depends_on = ['Dispute-Resolution-DAO']
 [repl.analysis]
 passes = ['check_checker']
 
