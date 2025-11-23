@@ -12,6 +12,7 @@
 (define-constant ERR_TEMPLATE_NOT_FOUND (err u111))
 (define-constant ERR_TEMPLATE_INACTIVE (err u112))
 (define-constant ERR_INVALID_TEMPLATE_DATA (err u113))
+(define-constant ERR_BATCH_TOO_LARGE (err u114))
 
 (define-constant VOTING_PERIOD u144)
 (define-constant MIN_STAKE u1000000)
@@ -1002,4 +1003,83 @@
         category-data (get active-templates category-data)
         u0
     )
+)
+
+(define-constant MAX_DISPUTE_BATCH_SIZE u50)
+
+(define-private (is-resolved-status (status (string-ascii 30)))
+    (or
+        (is-eq status "resolved-plaintiff")
+        (is-eq status "resolved-defendant")
+        (is-eq status "quick-resolved-plaintiff")
+        (is-eq status "quick-resolved-defendant")
+    )
+)
+
+(define-private (is-quick-status (status (string-ascii 30)))
+    (or
+        (is-eq status "quick-resolved-plaintiff")
+        (is-eq status "quick-resolved-defendant")
+    )
+)
+
+(define-private (is-challenged-status (status (string-ascii 30)))
+    (is-eq status "challenged")
+)
+
+(define-private (accumulate-dispute-summary
+        (dispute-id uint)
+        (acc {
+            total: uint,
+            open: uint,
+            resolved: uint,
+            quick-settled: uint,
+            challenged: uint,
+        })
+    )
+    (let ((maybe-dispute (map-get? disputes dispute-id)))
+        (match maybe-dispute
+            dispute (let (
+                    (status (get status dispute))
+                    (is-resolved (is-resolved-status status))
+                    (is-quick (is-quick-status status))
+                    (is-challenged (is-challenged-status status))
+                )
+                {
+                    total: (+ (get total acc) u1),
+                    open: (+ (get open acc)
+                        (if is-resolved
+                            u0
+                            u1
+                        )),
+                    resolved: (+ (get resolved acc)
+                        (if is-resolved
+                            u1
+                            u0
+                        )),
+                    quick-settled: (+ (get quick-settled acc)
+                        (if is-quick
+                            u1
+                            u0
+                        )),
+                    challenged: (+ (get challenged acc)
+                        (if is-challenged
+                            u1
+                            u0
+                        )),
+                }
+            )
+            acc
+        )
+    )
+)
+
+(define-read-only (get-dispute-batch-summary (dispute-ids (list 50 uint)))
+    (fold accumulate-dispute-summary dispute-ids {
+        total: u0,
+        open: u0,
+        resolved: u0,
+        quick-settled: u0,
+        challenged: u0,
+    })
 )
